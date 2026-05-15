@@ -1,217 +1,165 @@
-"""
-Q-Res Core: Quantile-Based Residual Regularization for VLA Action Distributions
-
-This module implements the QResWrapper class that wraps a frozen VLA backbone
-and applies quantile crossing penalties to correct hallucinated action distributions.
-"""
+"""Core Q-Res implementation: Vector Quantization and Residual Steering."""
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Tuple, Optional, Dict, Any
+
+
+class VectorQuantizer(nn.Module):
+    """Vector Quantization layer with straight-through estimator.
+    
+    Implements VQ-VAE style quantization for action residual correction.
+    """
+    
+    def __init__(self, num_embeddings: int, embedding_dim: int, commitment_cost: float = 0.25):
+        super().__init__()
+        self.num_embeddings = num_embeddings
+        self.embedding_dim = embedding_dim
+        self.commitment_cost = commitment_cost
+        
+        # Learnable codebook
+        self.embedding = nn.Embedding(num_embeddings, embedding_dim)
+        self.embedding.weight.data.uniform_(-1/num_embeddings, 1/num_embeddings)
+    
+    def forward(self, z: torch.Tensor):
+        """
+        Args:
+            z: Input tensor of shape (batch, dim)
+        
+        Returns:
+            quantized: Quantized tensor (same shape as z)
+            loss: VQ loss (codebook + commitment)
+            info: Dictionary with perplexity and cluster usage
+        """
+        # Flatten input if needed
+        input_shape = z.shape
+        z_flat = z.view(-1, self.embedding_dim)
+        
+        # Compute distances to codebook entries
+        distances = (
+            torch.sum(z_flat**2, dim=1, keepdim=True) 
+            - 2 * torch.matmul(z_flat, self.embedding.weight.t())
+            + torch.sum(self.embedding.weight**2, dim=1)
+        )
+        
+        # Get nearest neighbors
+        encoding_indices = torch.argmin(distances, dim=1).unsqueeze(1)
+        encodings = torch.zeros(encoding_indices.shape[0], self.num_embeddings, device=z.device)
+        encodings.scatter_(1, encoding_indices, 1)
+        
+        # Quantize
+        quantized = torch.matmul(encodings, self.embedding.weight)
+        quantized = quantized.view(input_shape)
+        
+        # Compute losses
+        codebook_loss = F.mse_loss(quantized.detach(), z)
+        commitment_loss = F.mse_loss(quantized, z.detach())
+        loss = codebook_loss + self.commitment_cost * commitment_loss
+        
+        # Straight-through estimator
+        quantized = z + (quantized - z).detach()
+        
+        # Compute perplexity
+        avg_probs = torch.mean(encodings, dim=0)
+        perplexity = torch.exp(-torch.sum(avg_probs * torch.log(avg_probs + 1e-10)))
+        
+        # Compute cluster usage
+        cluster_usage = torch.sum(torch.any(encodings > 0, dim=0)).item() / self.num_embeddings
+        
+        return quantized, loss, {"perplexity": perplexity.item(), "cluster_usage": cluster_usage}
 
 
 class QResWrapper(nn.Module):
-    """
-    Quantile-Based Residual Regularization wrapper for frozen VLA models.
+    """Quantized Residual Steering wrapper for frozen VLA models.
     
-    Operates purely in action distribution space, detecting and suppressing
-    overconfident predictions in OOD scenarios via quantile crossing penalties.
-    
-    Args:
-        vla_backbone: Frozen VLA model (e.g., Octo, RT-2) with methods:
-            - get_action_distribution(images, language, proprio) -> (mu, sigma)
-            - get_hidden_state() -> latent features for quantile head
-        num_quantiles: Number of quantiles to predict (default: 5)
-        action_dim: Dimensionality of action space (default: 7 for Sawyer arm)
-        hidden_dim: Hidden dimension of quantile head MLP (default: 64)
+    Injects discrete latent corrections into frozen VLA forward passes
+    to mitigate long-horizon action drift.
     """
     
     def __init__(
         self,
-        vla_backbone: nn.Module,
-        num_quantiles: int = 5,
-        action_dim: int = 7,
-        hidden_dim: int = 64,
+        vla_model: nn.Module,
+        codebook_size: int = 512,
+        embedding_dim: int = 64,
+        commitment_cost: float = 0.25,
+        hidden_dim: int = 128,
+        proprio_dim: int = 7,
+        lambda_scale: float = 1.0
     ):
         super().__init__()
+        self.vla_model = vla_model
+        self.lambda_scale = lambda_scale
         
-        # Freeze the backbone completely
-        self.vla = vla_backbone
-        for param in self.vla.parameters():
+        # Freeze base model
+        for param in self.vla_model.parameters():
             param.requires_grad = False
         
-        self.num_quantiles = num_quantiles
-        self.action_dim = action_dim
-        self.tau_values = torch.linspace(0.1, 0.9, num_quantiles)  # [0.1, 0.3, 0.5, 0.7, 0.9]
-        
-        # Quantile head: predicts residual corrections to quantile positions
-        self.quantile_head = nn.Sequential(
-            nn.Linear(256, hidden_dim),  # Assumes VLA hidden dim = 256 (Octo-small)
+        # Residual prediction MLP
+        self.residual_mlp = nn.Sequential(
+            nn.Linear(embedding_dim + proprio_dim, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
-            nn.Linear(hidden_dim, num_quantiles * action_dim),
+            nn.Linear(hidden_dim, embedding_dim)
         )
         
-        # Learnable regularization parameters
-        self.lambda_cross = nn.Parameter(torch.tensor(0.1))
-        self.gamma = nn.Parameter(torch.tensor(0.5))
+        # Vector quantizer
+        self.quantizer = VectorQuantizer(codebook_size, embedding_dim, commitment_cost)
         
-        # Register tau_values as buffer for GPU compatibility
-        self.register_buffer('tau_buf', self.tau_values)
+        # Scaling parameter
+        self.lambda_param = nn.Parameter(torch.tensor(lambda_scale))
     
-    def _compute_quantiles(
-        self,
-        mu: torch.Tensor,
-        sigma: torch.Tensor,
-        q_residuals: torch.Tensor,
-    ) -> torch.Tensor:
+    def forward(self, images: torch.Tensor, proprio: torch.Tensor, language=None):
         """
-        Compute quantile predictions from Gaussian parameters and residuals.
-        
         Args:
-            mu: Mean of action distribution [B, action_dim]
-            sigma: Std dev of action distribution [B, action_dim]
-            q_residuals: Learned residuals from quantile head [B, num_quantiles * action_dim]
+            images: Visual input (B, C, H, W)
+            proprio: Proprioceptive state (B, proprio_dim)
+            language: Optional language tokens
         
         Returns:
-            q_pred: Quantile predictions [B, num_quantiles, action_dim]
+            action: Corrected action output
+            vq_loss: Vector quantization loss (for training)
+            vq_info: VQ statistics dictionary
         """
-        # Reshape residuals
-        q_residuals = q_residuals.view(-1, self.num_quantiles, self.action_dim)
+        # Get frozen VLA latents (implementation depends on specific VLA)
+        # This is a placeholder - actual implementation uses hooks
+        with torch.no_grad():
+            if hasattr(self.vla_model, 'get_latents'):
+                latents = self.vla_model.get_latents(images, language)
+            else:
+                # Fallback: assume standard transformer output
+                latents = self.vla_model(images) if language is None else self.vla_model(images, language)
+                if isinstance(latents, tuple):
+                    latents = latents[0]
         
-        # Compute inverse normal CDF for tau values
-        phi_inv = torch.erfinv(2 * self.tau_buf - 1) * torch.sqrt(torch.tensor(2.0))
-        phi_inv = phi_inv.to(mu.device)  # [num_quantiles]
+        # Ensure latents have correct dimension
+        if latents.dim() > 2:
+            latents = latents.mean(dim=1)  # Global average pooling
         
-        # Base quantiles from Gaussian assumption
-        base_quantiles = mu.unsqueeze(1) + sigma.unsqueeze(1) * phi_inv.view(-1, 1)
-        # [B, 1, action_dim] + [B, 1, action_dim] * [num_quantiles, 1] -> [B, num_quantiles, action_dim]
+        # Project to embedding dim if needed
+        if latents.shape[-1] != self.residual_mlp[0].in_features - proprio.shape[-1]:
+            # Simple projection (in practice, use learned projector)
+            latents = F.adaptive_avg_pool1d(latents.transpose(1, 2), 
+                                           self.residual_mlp[0].in_features - proprio.shape[-1]).transpose(1, 2)
         
-        # Add learned residuals
-        q_pred = base_quantiles + q_residuals
+        # Concatenate latent and proprioception
+        combined = torch.cat([latents, proprio], dim=-1)
         
-        return q_pred
-    
-    def _quantile_crossing_penalty(self, q_pred: torch.Tensor) -> torch.Tensor:
-        """
-        Compute quantile crossing penalty to enforce monotonicity.
+        # Predict residual
+        residual_hat = self.residual_mlp(combined)
         
-        Args:
-            q_pred: Quantile predictions [B, num_quantiles, action_dim]
+        # Quantize residual
+        residual_quant, vq_loss, vq_info = self.quantizer(residual_hat)
         
-        Returns:
-            loss_cross: Scalar penalty for quantile crossings
-        """
-        # Compute differences between consecutive quantiles
-        diff = q_pred[:, 1:, :] - q_pred[:, :-1, :]  # [B, num_quantiles-1, action_dim]
+        # Apply scaled correction
+        latents_corrected = latents + self.lambda_param * residual_quant
         
-        # Penalty when diff < 0 (crossing occurs)
-        violations = F.relu(-diff)  # [B, num_quantiles-1, action_dim]
+        # Get action from frozen head
+        with torch.no_grad():
+            if hasattr(self.vla_model, 'decode_action'):
+                action = self.vla_model.decode_action(latents_corrected, language)
+            else:
+                # Fallback: simple linear head (should be replaced with actual VLA head)
+                action = latents_corrected.mean(dim=1) if latents_corrected.dim() > 2 else latents_corrected
         
-        # Sum squared violations
-        loss_cross = (violations ** 2).mean()
-        
-        return loss_cross
-    
-    def forward(
-        self,
-        images: torch.Tensor,
-        language: Optional[torch.Tensor] = None,
-        proprioception: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Forward pass with quantile-based residual correction.
-        
-        Args:
-            images: Visual input [B, C, H, W]
-            language: Language embeddings [B, L, D] or None
-            proprioception: Proprioceptive state [B, P] or None
-        
-        Returns:
-            mu_corr: Corrected mean [B, action_dim]
-            sigma_corr: Corrected std dev [B, action_dim]
-            loss_cross: Quantile crossing penalty (scalar)
-        """
-        # Get base action distribution from frozen VLA
-        mu, sigma = self.vla.get_action_distribution(images, language, proprioception)
-        # [B, action_dim], [B, action_dim]
-        
-        # Get hidden state for quantile head
-        h_vla = self.vla.get_hidden_state()  # [B, 256]
-        
-        # Predict quantile residuals
-        q_residuals = self.quantile_head(h_vla)  # [B, num_quantiles * action_dim]
-        
-        # Compute quantile predictions
-        q_pred = self._compute_quantiles(mu, sigma, q_residuals)  # [B, num_quantiles, action_dim]
-        
-        # Compute crossing penalty
-        loss_cross = self._quantile_crossing_penalty(q_pred)
-        
-        # Apply distributional correction
-        # Gradient-based mean shift
-        grad_mu = torch.autograd.grad(
-            loss_cross, mu, retain_graph=True, create_graph=False
-        )[0]
-        mu_corr = mu - self.lambda_cross * grad_mu
-        
-        # Variance inflation based on crossing penalty
-        sigma_corr = sigma * torch.exp(-self.gamma * loss_cross.detach())
-        
-        # Ensure sigma stays positive and bounded
-        sigma_corr = torch.clamp(sigma_corr, min=1e-6, max=10.0)
-        
-        return mu_corr, sigma_corr, loss_cross
-    
-    def sample_action(
-        self,
-        mu_corr: torch.Tensor,
-        sigma_corr: torch.Tensor,
-        deterministic: bool = False,
-    ) -> torch.Tensor:
-        """
-        Sample action from corrected distribution.
-        
-        Args:
-            mu_corr: Corrected mean [B, action_dim]
-            sigma_corr: Corrected std dev [B, action_dim]
-            deterministic: If True, return mean instead of sampling
-        
-        Returns:
-            action: Sampled action [B, action_dim]
-        """
-        if deterministic:
-            return mu_corr
-        
-        # Reparameterized sampling
-        noise = torch.randn_like(mu_corr)
-        action = mu_corr + sigma_corr * noise
-        
-        return action
-
-
-class QuantileCrossingLoss(nn.Module):
-    """
-    Standalone quantile crossing loss for custom training loops.
-    """
-    
-    def __init__(self, num_quantiles: int = 5):
-        super().__init__()
-        self.num_quantiles = num_quantiles
-    
-    def forward(self, q_pred: torch.Tensor) -> torch.Tensor:
-        """
-        Compute quantile crossing penalty.
-        
-        Args:
-            q_pred: Quantile predictions [B, num_quantiles, action_dim]
-        
-        Returns:
-            loss: Scalar crossing penalty
-        """
-        diff = q_pred[:, 1:, :] - q_pred[:, :-1, :]
-        violations = F.relu(-diff)
-        loss = (violations ** 2).mean()
-        return loss
+        return action, vq_loss, vq_info

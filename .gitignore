@@ -24,7 +24,6 @@ wheels/
 venv/
 env/
 ENV/
-.venv
 
 # IDE
 .vscode/
@@ -33,18 +32,10 @@ ENV/
 *.swo
 *~
 
-# Jupyter Notebook
-.ipynb_checkpoints
-
-# PyTorch
-*.pth
+# Checkpoints
 *.pt
-checkpoints/
-
-# Testing
-.pytest_cache/
-.coverage
-htmlcov/
+*.pth
+*.ckpt
 
 # Logs
 *.log
@@ -52,8 +43,3 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
-
-# Project specific
-wandb/
-runs/
-*.yaml !configs/
