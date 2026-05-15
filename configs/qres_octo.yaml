@@ -1,0 +1,35 @@
+# Q-Res Configuration for Octo Integration
+
+# Model Configuration
+model:
+  base_model: "octo-small"  # or "octo-base", "rt-2-x"
+  num_quantiles: 5
+  action_dim: 7  # Sawyer arm: 7 DoF
+  hidden_dim: 64  # Quantile head hidden dimension
+
+# Training Configuration
+training:
+  dataset: "metaworld-mt10"  # or "metaworld-mt50", "bridge_data"
+  batch_size: 256
+  learning_rate: 3.0e-4
+  weight_decay: 0.01
+  train_steps: 2000
+  alpha: 0.1  # Weight for quantile crossing loss
+  
+# Evaluation Configuration
+evaluation:
+  benchmark: "mt10"
+  episodes: 50
+  deterministic: false  # Sample from distribution if true
+
+# Hardware Configuration
+hardware:
+  device: "cuda"
+  mixed_precision: true
+  num_workers: 4
+
+# Output Configuration
+output:
+  checkpoint_dir: "checkpoints/qres_octo_mt10"
+  log_interval: 100
+  save_best: true
