@@ -1,0 +1,19 @@
+{
+  "raw": {
+    "reach-v3": 0.0,
+    "push-v3": 0.0,
+    "pick-place-v3": 0.0,
+    "door-open-v3": 0.0,
+    "drawer-open-v3": 0.0
+  },
+  "qres": {
+    "reach-v3": 0.0,
+    "push-v3": 0.0,
+    "pick-place-v3": 0.0,
+    "door-open-v3": 0.0,
+    "drawer-open-v3": 0.0
+  },
+  "avg_raw": 0.0,
+  "avg_qres": 0.0,
+  "delta": 0.0
+}
